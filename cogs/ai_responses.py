@@ -1,4 +1,9 @@
+import asyncio
+import base64
+import io
+
 import openai
+from discord import File
 from discord.ext import commands
 
 #########################
@@ -92,10 +97,10 @@ class ai_responses(commands.Cog):
                     model=model,
                     #prompt=prompt,
                     messages=ai_messages,
-                    temperature=0.9,
-                    max_tokens=max_tokens)
-            except Exception:
+                    max_completion_tokens=max_tokens)
+            except Exception as e:
                 await message.reply("Something broke :(")
+                self.bot.dispatch('log', f"OpenAI: Error generating response for {message.author}: {e}")
                 return
 
             response_text = response.choices[0].message.content.strip()[:2000]
@@ -114,32 +119,50 @@ class ai_responses(commands.Cog):
     #Image generation
     @commands.Cog.listener()
     async def on_ai_image(self, message, prompt):
+        placeholder = await message.reply("Generating image... ⏳")
 
-        try:
-            response = openai.images.generate(
-                model="dall-e-3",
-                prompt=prompt,
-                n=1,
-                size="1024x1024")
-        except openai.OpenAIError as e:
-            self.bot.dispatch('log',
-            f"OpenAI: {message.author} attempted to use image AI but was moderated on input: '{prompt}'. Error: '{e}'")
-            await message.reply("I'm not responding to that")
-            return
-        except Exception:
-            await message.reply("Something went wrong :(")
-            return
+        async with openai.AsyncOpenAI(api_key=self.bot.ai_key) as client:
+            try:
+                async with asyncio.timeout(45):
+                    response = await client.images.generate(
+                        model="gpt-image-2.6-flare",
+                        prompt=prompt,
+                        n=1,
+                        size="1024x1024")
+            except TimeoutError:
+                await placeholder.edit(
+                    content="Image generation timed out after 45 seconds.")
+                return
+            except openai.BadRequestError as e:
+                if e.code in {"content_policy_violation", "moderation_blocked"}:
+                    self.bot.dispatch('log',
+                    f"OpenAI: {message.author} attempted to use image AI but was moderated on input: '{prompt}'. Error: '{e}'")
+                    await placeholder.edit(content="I'm not responding to that")
+                else:
+                    self.bot.dispatch(
+                        'log',
+                        f"OpenAI: Error generating image for {message.author}: {e}")
+                    await placeholder.edit(content="Something went wrong :(")
+                return
+            except openai.OpenAIError as e:
+                self.bot.dispatch(
+                    'log',
+                    f"OpenAI: Error generating image for {message.author}: {e}")
+                await placeholder.edit(content="Something went wrong :(")
+                return
+            except Exception:
+                await placeholder.edit(content="Something went wrong :(")
+                return
 
         
-        image_url = response.data[0].url
+        image_bytes = base64.b64decode(response.data[0].b64_json)
         
         self.bot.dispatch('log',
-        f"OpenAI: {message.author} used the AI to generate an image. Prompt: '{prompt}', Image url: '{image_url}'")
-        #1 image cost = $0.04, same as 2500 response tokens
+        f"OpenAI: {message.author} used the AI to generate an image. Prompt: '{prompt}'")
+        await self.bot.api.ai_add_usage(message.author.id, 'image', response.usage.total_tokens)
 
-        await self.bot.api.ai_add_usage(message.author.id, 'image', 2500)
-
-        await message.reply(image_url)
+        image_file = File(io.BytesIO(image_bytes), filename=f"ai_generated_image.png")
+        await placeholder.edit(content=None, attachments=[image_file])
         
 
 #########################
